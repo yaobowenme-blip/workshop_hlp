@@ -59,14 +59,30 @@ def _validate_non_empty_str(value: str, field_name: str) -> None:
         raise ValueError(f"{field_name} must be a non-empty string.")
 
 
-def _validate_positive_int(value: int, field_name: str) -> None:
+def _validate_positive_int(value: Any, field_name: str) -> None:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise ValueError(f"{field_name} must be a positive integer.")
 
 
-def _validate_finite_number(value: float, field_name: str) -> None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+def _validate_non_negative_int(value: Any, field_name: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{field_name} must be a non-negative integer.")
+
+
+def _normalize_finite_float(value: Any, field_name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{field_name} must be a finite number.")
+    try:
+        normalized = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{field_name} must be representable as a finite float.") from exc
+    if not math.isfinite(normalized):
+        raise ValueError(f"{field_name} must be a finite number.")
+    if isinstance(value, int) and int(normalized) != value:
+        raise ValueError(f"{field_name} cannot be represented exactly as float64 without precision loss.")
+    if normalized == 0.0:
+        return 0.0
+    return normalized
 
 
 def _validate_unique_names(names: tuple[str, ...], field_name: str, *, allow_empty: bool = False) -> None:
@@ -97,14 +113,15 @@ class ActionSpec:
         if self.clip_range is not None:
             if not isinstance(self.clip_range, tuple) or len(self.clip_range) != 2:
                 raise ValueError("action.clip_range must be None or a 2-tuple of (low, high).")
-            low, high = self.clip_range
-            _validate_finite_number(low, "action.clip_range[0]")
-            _validate_finite_number(high, "action.clip_range[1]")
+            low = _normalize_finite_float(self.clip_range[0], "action.clip_range[0]")
+            high = _normalize_finite_float(self.clip_range[1], "action.clip_range[1]")
             if low >= high:
                 raise ValueError("action.clip_range lower bound must be strictly less than upper bound.")
-        _validate_finite_number(self.scale, "action.scale")
-        if self.scale <= 0:
+            object.__setattr__(self, "clip_range", (low, high))
+        scale = _normalize_finite_float(self.scale, "action.scale")
+        if scale <= 0.0:
             raise ValueError("action.scale must be strictly positive.")
+        object.__setattr__(self, "scale", scale)
         _validate_non_empty_str(self.scale_unit, "action.scale_unit")
         _validate_non_empty_str(self.semantics, "action.semantics")
 
@@ -112,8 +129,8 @@ class ActionSpec:
         return {
             "dim": self.dim,
             "dtype": self.dtype,
-            "clip_range": None if self.clip_range is None else [float(self.clip_range[0]), float(self.clip_range[1])],
-            "scale": float(self.scale),
+            "clip_range": None if self.clip_range is None else [self.clip_range[0], self.clip_range[1]],
+            "scale": self.scale,
             "scale_unit": self.scale_unit,
             "semantics": self.semantics,
         }
@@ -126,15 +143,15 @@ class ActionSpec:
         else:
             if not isinstance(clip_raw, (list, tuple)) or len(clip_raw) != 2:
                 raise ValueError("action.clip_range must be None or contain exactly two bounds.")
-            _validate_finite_number(clip_raw[0], "action.clip_range[0]")
-            _validate_finite_number(clip_raw[1], "action.clip_range[1]")
-            clip_range = (float(clip_raw[0]), float(clip_raw[1]))
-        _validate_finite_number(data["scale"], "action.scale")
+            clip_range = (
+                _normalize_finite_float(clip_raw[0], "action.clip_range[0]"),
+                _normalize_finite_float(clip_raw[1], "action.clip_range[1]"),
+            )
         return cls(
             dim=data["dim"],
             dtype=data["dtype"],
             clip_range=clip_range,
-            scale=float(data["scale"]),
+            scale=_normalize_finite_float(data["scale"], "action.scale"),
             scale_unit=data["scale_unit"],
             semantics=data["semantics"],
         )
@@ -246,14 +263,23 @@ class ObservationSpec:
             raise ValueError("observation.fields must be a sequence.")
         fields = tuple(ObservationField.from_dict(item) for item in raw_fields)
         spec = cls(fields=fields, dtype=data["dtype"])
-        if "dim" in data and data["dim"] != spec.dim:
-            raise ValueError(f"observation.dim mismatch: expected {spec.dim}, got {data['dim']}.")
+        if "dim" in data:
+            _validate_positive_int(data["dim"], "observation.dim")
+            if data["dim"] != spec.dim:
+                raise ValueError(f"observation.dim mismatch: expected {spec.dim}, got {data['dim']}.")
         expected_slices = spec.slices
         for item, field in zip(raw_fields, fields, strict=True):
             if "slice" in item:
                 sl = expected_slices[field.name]
                 raw_slice = item["slice"]
-                if not isinstance(raw_slice, (list, tuple)) or list(raw_slice) != [sl.start, sl.stop]:
+                if not isinstance(raw_slice, (list, tuple)) or len(raw_slice) != 2:
+                    raise ValueError(
+                        f"observation field '{field.name}' slice mismatch: "
+                        f"expected [{sl.start}, {sl.stop}], got {raw_slice}."
+                    )
+                _validate_non_negative_int(raw_slice[0], f"observation field '{field.name}' slice[0]")
+                _validate_non_negative_int(raw_slice[1], f"observation field '{field.name}' slice[1]")
+                if [raw_slice[0], raw_slice[1]] != [sl.start, sl.stop]:
                     raise ValueError(
                         f"observation field '{field.name}' slice mismatch: "
                         f"expected [{sl.start}, {sl.stop}], got {raw_slice}."

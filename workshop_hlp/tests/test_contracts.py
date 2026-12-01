@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
+import math
 import re
 from dataclasses import replace
 
@@ -75,6 +78,69 @@ EXPECTED_ACTOR_LAYOUT = (
 )
 
 EXPECTED_CRITIC_EXTRA = ("base_lin_vel", 3, slice(78, 81), "m/s", "base", False)
+
+EXPECTED_DEFAULT_DIGEST = "bb3c5a901a16ad3a7cbfb945d040bac47207bee6f8433cc5170d4f281a54a1a3"
+
+EXPECTED_FIELD_DESCRIPTIONS = {
+    "base_ang_vel": "Base angular velocity in body frame.",
+    "projected_gravity": "Gravity direction projected into body frame.",
+    "velocity_commands": "Commanded [vx, vy, wz] in yaw-aligned base frame.",
+    "joint_pos_rel": "Controlled joint positions relative to default joint positions.",
+    "joint_vel_rel": "Controlled joint velocities relative to default joint velocities.",
+    "last_action": "Previous policy step action (clipped when action.clip_range is set).",
+    "base_lin_vel": "Base linear velocity in body frame.",
+}
+
+
+def _build_independent_expected_payload() -> dict:
+    actor_fields = [
+        {
+            "name": name,
+            "dim": dim,
+            "unit": unit,
+            "frame": frame,
+            "description": EXPECTED_FIELD_DESCRIPTIONS[name],
+            "uses_controlled_joint_order": uses_joint_order,
+            "slice": [sl.start, sl.stop],
+        }
+        for name, dim, sl, unit, frame, uses_joint_order in EXPECTED_ACTOR_LAYOUT
+    ]
+    extra_name, extra_dim, extra_sl, extra_unit, extra_frame, extra_joint_order = EXPECTED_CRITIC_EXTRA
+    critic_fields = [
+        *actor_fields,
+        {
+            "name": extra_name,
+            "dim": extra_dim,
+            "unit": extra_unit,
+            "frame": extra_frame,
+            "description": EXPECTED_FIELD_DESCRIPTIONS[extra_name],
+            "uses_controlled_joint_order": extra_joint_order,
+            "slice": [extra_sl.start, extra_sl.stop],
+        },
+    ]
+    return {
+        "task_id": EXPECTED_TASK_ID,
+        "controlled_joint_names": list(EXPECTED_CONTROLLED_JOINTS),
+        "locked_hand_joint_names": list(EXPECTED_LOCKED_HAND_JOINTS),
+        "action": {
+            "dim": 23,
+            "dtype": "float32",
+            "clip_range": None,
+            "scale": 0.5,
+            "scale_unit": "rad",
+            "semantics": "normalized_joint_position_offset",
+        },
+        "actor_observation": {
+            "dim": 78,
+            "dtype": "float32",
+            "fields": actor_fields,
+        },
+        "critic_observation": {
+            "dim": 81,
+            "dtype": "float32",
+            "fields": critic_fields,
+        },
+    }
 
 
 def _swap_tuple(items: tuple, i: int, j: int) -> tuple:
@@ -177,6 +243,15 @@ def test_serialization_round_trip_and_digest_stability() -> None:
     digest = contract.digest()
     assert re.fullmatch(r"[0-9a-f]{64}", digest) is not None
 
+    # Pin both the canonical JSON payload and the SHA-256 algorithm independently of production digest().
+    independent_payload = _build_independent_expected_payload()
+    independent_json = json.dumps(independent_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    independent_digest = hashlib.sha256(independent_json.encode("utf-8")).hexdigest()
+    assert independent_digest == EXPECTED_DEFAULT_DIGEST
+    assert contract.to_dict() == independent_payload
+    assert contract.to_json() == independent_json
+    assert digest == EXPECTED_DEFAULT_DIGEST
+
     rebuilt = build_g1_flat_policy_io_contract()
     assert rebuilt == contract
     assert rebuilt.digest() == digest
@@ -190,12 +265,20 @@ def test_serialization_round_trip_and_digest_stability() -> None:
     assert from_json == contract
     assert from_json.digest() == digest
 
-    # Explicit clip_range variants must also round-trip cleanly and normalize int/float bounds.
+    # Explicit clip_range variants must round-trip cleanly and canonicalize int/float/-0.0 bounds.
     clipped_float = build_g1_flat_policy_io_contract(action_clip_range=(-1.0, 1.0))
     clipped_int = build_g1_flat_policy_io_contract(action_clip_range=(-1, 1))  # type: ignore[arg-type]
     assert clipped_int == clipped_float
     assert clipped_int.digest() == clipped_float.digest()
     assert PolicyIOContract.from_json(clipped_float.to_json()) == clipped_float
+
+    neg_zero_clip = build_g1_flat_policy_io_contract(action_clip_range=(-0.0, 1.0))
+    pos_zero_clip = build_g1_flat_policy_io_contract(action_clip_range=(0.0, 1.0))
+    assert neg_zero_clip == pos_zero_clip
+    assert neg_zero_clip.action.clip_range is not None
+    assert math.copysign(1.0, neg_zero_clip.action.clip_range[0]) == 1.0
+    assert neg_zero_clip.to_json() == pos_zero_clip.to_json()
+    assert neg_zero_clip.digest() == pos_zero_clip.digest()
 
 
 def test_digest_changes_when_joint_order_or_equal_width_field_order_changes() -> None:
@@ -271,7 +354,7 @@ def test_contract_validation_rejects_inconsistent_definitions() -> None:
     with pytest.raises(ValueError, match="action.dim"):
         replace(base, action=ActionSpec(dim=22))
 
-    # Invalid action clip_range bounds.
+    # Invalid action clip_range bounds and precision-loss / overflow numeric values.
     with pytest.raises(ValueError, match="strictly less"):
         ActionSpec(dim=23, clip_range=(1.0, 1.0))
     with pytest.raises(ValueError, match="strictly less"):
@@ -280,6 +363,16 @@ def test_contract_validation_rejects_inconsistent_definitions() -> None:
         ActionSpec(dim=23, clip_range=(float("nan"), 1.0))
     with pytest.raises(ValueError, match="2-tuple"):
         ActionSpec(dim=23, clip_range=(1.0,))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="precision loss"):
+        ActionSpec(dim=23, clip_range=(2**53, 2**53 + 1))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="precision loss"):
+        ActionSpec(dim=23, scale=2**53 + 1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="representable as a finite float"):
+        ActionSpec(dim=23, scale=10**400)  # type: ignore[arg-type]
+    bad_precision_action = copy.deepcopy(base.action.to_dict())
+    bad_precision_action["clip_range"] = [2**53, 2**53 + 1]
+    with pytest.raises(ValueError, match="precision loss"):
+        ActionSpec.from_dict(bad_precision_action)
 
     # Critic prefix mismatch (swapped equal-width fields only in critic).
     swapped_critic_prefix = _swap_tuple(base.actor_observation.fields, 0, 1) + base.critic_extra_fields
@@ -313,8 +406,28 @@ def test_contract_validation_rejects_inconsistent_definitions() -> None:
             ),
         )
 
-    # Corrupted slice metadata in deserialized dictionary.
+    # Corrupted slice / dim metadata (including float/bool types) in deserialized dictionary.
     corrupted = copy.deepcopy(base.to_dict())
     corrupted["actor_observation"]["fields"][0]["slice"] = [0, 4]
     with pytest.raises(ValueError, match="slice mismatch"):
         PolicyIOContract.from_dict(corrupted)
+
+    corrupted_float_dim = copy.deepcopy(base.to_dict())
+    corrupted_float_dim["actor_observation"]["dim"] = 78.0
+    with pytest.raises(ValueError, match="positive integer"):
+        PolicyIOContract.from_dict(corrupted_float_dim)
+
+    corrupted_bool_dim = copy.deepcopy(base.to_dict())
+    corrupted_bool_dim["actor_observation"]["dim"] = True
+    with pytest.raises(ValueError, match="positive integer"):
+        PolicyIOContract.from_dict(corrupted_bool_dim)
+
+    corrupted_bool_slice = copy.deepcopy(base.to_dict())
+    corrupted_bool_slice["actor_observation"]["fields"][0]["slice"] = [False, 3]
+    with pytest.raises(ValueError, match="non-negative integer"):
+        PolicyIOContract.from_dict(corrupted_bool_slice)
+
+    corrupted_float_slice = copy.deepcopy(base.to_dict())
+    corrupted_float_slice["actor_observation"]["fields"][0]["slice"] = [0.0, 3]
+    with pytest.raises(ValueError, match="non-negative integer"):
+        PolicyIOContract.from_dict(corrupted_float_slice)

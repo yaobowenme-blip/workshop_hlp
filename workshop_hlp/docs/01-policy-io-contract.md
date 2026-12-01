@@ -77,11 +77,12 @@ build_g1_flat_policy_io_contract(action_clip_range=...)
 
 ### 1. 内部校验辅助函数
 
-这 4 个私有函数被各类的 `__post_init__` 和 `from_dict` 复用，用来在构造期尽早拦截非法配置（Fail-Fast）：
+这 5 个私有函数被各类的 `__post_init__` 和 `from_dict` 复用，用来在构造期尽早拦截非法配置（Fail-Fast）：
 
 - `_validate_non_empty_str(value, field_name)`：检查 `value` 是字符串且去除空白后非空，否则抛 `ValueError`。
 - `_validate_positive_int(value, field_name)`：检查 `value` 是严格大于 0 的整数，并显式排除 `bool`（因为 Python 中 `isinstance(True, int)` 为真）。
-- `_validate_finite_number(value, field_name)`：检查 `value` 是非布尔数值（`int` 或 `float`）且有限（排除 `NaN`、`+inf`、`-inf`）。
+- `_validate_non_negative_int(value, field_name)`：检查 `value` 是大于等于 0 的非布尔整数，用于反序列化时校验切片端点（拒绝 `False` 或 `0.0`）。
+- `_normalize_finite_float(value, field_name)`：检查 `value` 是非布尔有限数值（排除 `bool`、`NaN`、`±inf` 和溢出 `float64` 的超大整数），拒绝 `int` 转 `float64` 丢失精度的值（如 `2**53 + 1`），并将 `-0.0` 统一规范化为 `+0.0`，确保等价契约的 JSON 与 SHA-256 指纹完全一致。
 - `_validate_unique_names(names, field_name, *, allow_empty=False)`：检查 `names` 为字符串元组、默认非空（`allow_empty=True` 时允许为空）、每个元素均为非空字符串，且不存在重复名称。
 
 ---
@@ -90,9 +91,9 @@ build_g1_flat_policy_io_contract(action_clip_range=...)
 
 **用途**：描述策略输出动作张量的静态元数据，包含 `dim`（动作维度）、`dtype`（数据类型）、`clip_range`（可选裁剪区间）、`scale`（缩放系数）、`scale_unit`（缩放单位）和 `semantics`（语义标识）。
 
-- `__post_init__()`：构造期校验动作元数据合法性。
-- `to_dict()`：转为纯 JSON 原生字典；将 `scale` 规范为 `float`，`clip_range` 为 `None` 时输出 `None`，否则转为双元素 `float` 列表 `[low, high]`。
-- `from_dict(data)`：从字典还原 `ActionSpec` 实例，对 `clip_range` 做格式转换与预校验后交给构造函数完成完整校验。
+- `__post_init__()`：构造期校验动作元数据合法性，并把 `clip_range` 与 `scale` 统一规范化为无 `-0.0`、无精度损失的 `float`。
+- `to_dict()`：转为纯 JSON 原生字典；直接输出规范化后的 `scale`，`clip_range` 为 `None` 时输出 `None`，否则输出双元素列表 `[low, high]`。
+- `from_dict(data)`：从字典还原 `ActionSpec` 实例，与 `__post_init__()` 共用 `_normalize_finite_float` 校验与规范化逻辑。
 
 #### 复杂方法结构图：`ActionSpec.__post_init__()`
 
@@ -104,17 +105,17 @@ build_g1_flat_policy_io_contract(action_clip_range=...)
   ├──► 判断 clip_range 是否为 None
   │       ├── 是 ──► 跳过区间边界检查（不启用显式硬裁剪）
   │       └── 否 ──► 检查为长度为 2 的 tuple
-  │                     └──► 检查 low、high 均为有限数
-  │                            └──► 检查下界严格小于上界
+  │                     └──► 用 _normalize_finite_float 规范化 low、high（统一 -0.0，拒绝精度丢失/溢出）
+  │                            └──► 检查规范化后 low < high，并写回规范化元组
   │
-  └──► 校验 scale 为有限数且严格大于 0，scale_unit 与 semantics 为非空字符串
+  └──► 用 _normalize_finite_float 规范化 scale 且校验 > 0，校验 scale_unit 与 semantics 非空
           │
           ▼
       校验通过（任一步失败则抛出 ValueError）
 ```
 
 **图解说明**：
-- 当 `clip_range` 不为 `None` 时，要求满足严格有序条件 $\text{low} < \text{high}$，且两者均为有限实数。
+- 当 `clip_range` 不为 `None` 时，在构造期就完成 `float64` 规范化（把 `-0.0` 归零为 `0.0`，拒绝 `2**53 + 1` 等无法无损表示的整数），再验证 $\text{low} < \text{high}$，保证对象等价性、JSON 编码与 SHA-256 指纹三者严格一致。
 - 缩放系数要求满足 $\text{scale} > 0$，保证动作符号与关节偏移方向一致且不退化为零缩放。
 
 #### 复杂方法结构图：`ActionSpec.from_dict(data)`
@@ -125,9 +126,9 @@ build_g1_flat_policy_io_contract(action_clip_range=...)
   ├──► 读取 clip_raw = data["clip_range"]
   │       ├── clip_raw is None ──► clip_range = None
   │       └── 否则 ──► 检查 clip_raw 为长度 2 的 list/tuple
-  │                      └──► 检查两端为有限数并转为 (float(low), float(high))
+  │                      └──► 调用 _normalize_finite_float 规范化两端为 (low, high)
   │
-  ├──► 检查 data["scale"] 为有限数并转为 float
+  ├──► 调用 _normalize_finite_float 规范化 data["scale"]
   │
   └──► 调用 cls(...) 构造对象 ──► 自动触发 ActionSpec.__post_init__() 全量校验
           │
@@ -135,7 +136,7 @@ build_g1_flat_policy_io_contract(action_clip_range=...)
       返回不可变的 ActionSpec 实例
 ```
 
-**图解说明**：JSON 中没有 `tuple` 类型，列表 `[low, high]` 在反序列化后需显式转回 `(float, float)`；同时统一转为 `float` 可以保证 `(-1, 1)` 与 `(-1.0, 1.0)` 在契约等价性和指纹上完全一致。
+**图解说明**：JSON 中没有 `tuple` 类型，列表 `[low, high]` 在反序列化后需显式转回 `(float, float)`；构造与反序列化共用 `_normalize_finite_float`，保证 `(-1, 1)`、`(-1.0, 1.0)` 以及 `(-0.0, 1.0)`、`(0.0, 1.0)` 在契约等价性和指纹上完全一致。
 
 ---
 
@@ -191,11 +192,11 @@ $$s_k = \sum_{j=0}^{k-1} d_j, \qquad e_k = s_k + d_k, \qquad \text{dim} = \sum_{
   │
   ├──► 构造 spec = cls(fields=..., dtype=data["dtype"])  (触发 __post_init__)
   │
-  ├──► 若 data 含 "dim" 字段 ──► 核对 data["dim"] == spec.dim（不一致则报错）
+  ├──► 若 data 含 "dim" 字段 ──► 先校验为非布尔正整数，再核对 data["dim"] == spec.dim（拒绝 78.0 / True）
   │
   └──► 计算 expected_slices = spec.slices，逐项比对 raw_fields
-          └──► 若某项含 "slice" ──► 核对 raw_slice == [sl.start, sl.stop]
-                                      （不一致则报错，拦截损坏清单）
+          └──► 若某项含 "slice" ──► 先校验为长度 2 的序列且两端为非布尔非负整数，
+                                     再核对 [start, stop] == [sl.start, sl.stop]（拒绝 [False, 3] / [0.0, 3]）
   │
   ▼
 返回校验通过的 ObservationSpec 实例
