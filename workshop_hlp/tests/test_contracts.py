@@ -1,0 +1,304 @@
+from __future__ import annotations
+
+import copy
+import re
+from dataclasses import replace
+
+import pytest
+
+from humanoid_learning.contracts import (
+    CONTROLLED_JOINT_NAMES,
+    G1_FLAT_POLICY_IO_CONTRACT,
+    LOCKED_HAND_JOINT_NAMES,
+    TASK_ID,
+    ActionSpec,
+    ObservationField,
+    ObservationSpec,
+    PolicyIOContract,
+    build_g1_flat_policy_io_contract,
+)
+
+# Independent expectations derived directly from the G1 flat-velocity specification.
+EXPECTED_TASK_ID = "HLP-Velocity-Flat-G1-v0"
+
+EXPECTED_CONTROLLED_JOINTS = (
+    "left_hip_pitch_joint",
+    "left_hip_roll_joint",
+    "left_hip_yaw_joint",
+    "left_knee_joint",
+    "left_ankle_pitch_joint",
+    "left_ankle_roll_joint",
+    "right_hip_pitch_joint",
+    "right_hip_roll_joint",
+    "right_hip_yaw_joint",
+    "right_knee_joint",
+    "right_ankle_pitch_joint",
+    "right_ankle_roll_joint",
+    "torso_joint",
+    "left_shoulder_pitch_joint",
+    "left_shoulder_roll_joint",
+    "left_shoulder_yaw_joint",
+    "left_elbow_pitch_joint",
+    "left_elbow_roll_joint",
+    "right_shoulder_pitch_joint",
+    "right_shoulder_roll_joint",
+    "right_shoulder_yaw_joint",
+    "right_elbow_pitch_joint",
+    "right_elbow_roll_joint",
+)
+
+EXPECTED_LOCKED_HAND_JOINTS = (
+    "left_five_joint",
+    "left_three_joint",
+    "left_six_joint",
+    "left_four_joint",
+    "left_zero_joint",
+    "left_one_joint",
+    "left_two_joint",
+    "right_five_joint",
+    "right_three_joint",
+    "right_six_joint",
+    "right_four_joint",
+    "right_zero_joint",
+    "right_one_joint",
+    "right_two_joint",
+)
+
+EXPECTED_ACTOR_LAYOUT = (
+    ("base_ang_vel", 3, slice(0, 3), "rad/s", "base", False),
+    ("projected_gravity", 3, slice(3, 6), "dimensionless", "base", False),
+    ("velocity_commands", 3, slice(6, 9), "m/s, m/s, rad/s", "yaw_aligned_base", False),
+    ("joint_pos_rel", 23, slice(9, 32), "rad", "joint", True),
+    ("joint_vel_rel", 23, slice(32, 55), "rad/s", "joint", True),
+    ("last_action", 23, slice(55, 78), "dimensionless", "joint", True),
+)
+
+EXPECTED_CRITIC_EXTRA = ("base_lin_vel", 3, slice(78, 81), "m/s", "base", False)
+
+
+def _swap_tuple(items: tuple, i: int, j: int) -> tuple:
+    mutable = list(items)
+    mutable[i], mutable[j] = mutable[j], mutable[i]
+    return tuple(mutable)
+
+
+def test_task_id_and_action_metadata() -> None:
+    contract = G1_FLAT_POLICY_IO_CONTRACT
+    assert TASK_ID == EXPECTED_TASK_ID
+    assert contract.task_id == EXPECTED_TASK_ID
+
+    assert contract.action_dim == 23
+    assert contract.action.dim == 23
+    assert contract.action.dtype == "float32"
+    assert contract.action.clip_range == (-1.0, 1.0)
+    assert contract.action.scale == 0.5
+    assert contract.action.scale_unit == "rad"
+
+
+def test_controlled_and_locked_hand_joints_order_uniqueness_and_disjointness() -> None:
+    contract = G1_FLAT_POLICY_IO_CONTRACT
+
+    assert len(CONTROLLED_JOINT_NAMES) == 23
+    assert len(set(CONTROLLED_JOINT_NAMES)) == 23
+    assert CONTROLLED_JOINT_NAMES == EXPECTED_CONTROLLED_JOINTS
+    assert contract.controlled_joint_names == EXPECTED_CONTROLLED_JOINTS
+
+    assert contract.joint_index("left_hip_pitch_joint") == 0
+    assert contract.joint_index("left_knee_joint") == 3
+    assert contract.joint_index("right_hip_pitch_joint") == 6
+    assert contract.joint_index("right_knee_joint") == 9
+    assert contract.joint_index("torso_joint") == 12
+    assert contract.joint_index("left_shoulder_pitch_joint") == 13
+    assert contract.joint_index("right_shoulder_pitch_joint") == 18
+    assert contract.joint_index("right_elbow_roll_joint") == 22
+
+    assert len(LOCKED_HAND_JOINT_NAMES) == 14
+    assert len(set(LOCKED_HAND_JOINT_NAMES)) == 14
+    assert LOCKED_HAND_JOINT_NAMES == EXPECTED_LOCKED_HAND_JOINTS
+    assert contract.locked_hand_joint_names == EXPECTED_LOCKED_HAND_JOINTS
+
+    assert set(contract.controlled_joint_names).isdisjoint(contract.locked_hand_joint_names)
+
+
+def test_actor_observation_layout_and_slices() -> None:
+    contract = G1_FLAT_POLICY_IO_CONTRACT
+    actor = contract.actor_observation
+
+    assert contract.actor_obs_dim == 78
+    assert actor.dim == 78
+    assert actor.dtype == "float32"
+
+    actual_layout = tuple(
+        (
+            field.name,
+            field.dim,
+            actor.slices[field.name],
+            field.unit,
+            field.frame,
+            field.uses_controlled_joint_order,
+        )
+        for field in actor.fields
+    )
+    assert actual_layout == EXPECTED_ACTOR_LAYOUT
+
+
+def test_critic_observation_actor_prefix_and_base_lin_vel_tail() -> None:
+    contract = G1_FLAT_POLICY_IO_CONTRACT
+    actor = contract.actor_observation
+    critic = contract.critic_observation
+
+    assert contract.critic_obs_dim == 81
+    assert critic.dim == 81
+    assert critic.dtype == "float32"
+
+    # First 78 dimensions must match Actor fields and slices identically.
+    assert critic.fields[: len(actor.fields)] == actor.fields
+    for field in actor.fields:
+        assert critic.slices[field.name] == actor.slices[field.name]
+
+    # Trailing 3 dimensions must be base_lin_vel [78:81] in body frame (m/s).
+    assert len(contract.critic_extra_fields) == 1
+    extra = contract.critic_extra_fields[0]
+    actual_extra = (
+        extra.name,
+        extra.dim,
+        critic.slices[extra.name],
+        extra.unit,
+        extra.frame,
+        extra.uses_controlled_joint_order,
+    )
+    assert actual_extra == EXPECTED_CRITIC_EXTRA
+
+
+def test_serialization_round_trip_and_digest_stability() -> None:
+    contract = G1_FLAT_POLICY_IO_CONTRACT
+    digest = contract.digest()
+    assert re.fullmatch(r"[0-9a-f]{64}", digest) is not None
+
+    rebuilt = build_g1_flat_policy_io_contract()
+    assert rebuilt == contract
+    assert rebuilt.digest() == digest
+
+    # Equivalent contract constructed with int bounds instead of float bounds must match digest.
+    equivalent_with_int_bounds = replace(
+        contract,
+        action=replace(contract.action, clip_range=(-1, 1)),  # type: ignore[arg-type]
+    )
+    assert equivalent_with_int_bounds == contract
+    assert equivalent_with_int_bounds.digest() == digest
+
+    from_dict = PolicyIOContract.from_dict(contract.to_dict())
+    assert from_dict == contract
+    assert from_dict.digest() == digest
+
+    from_json = PolicyIOContract.from_json(contract.to_json())
+    assert from_json == contract
+    assert from_json.digest() == digest
+
+
+def test_digest_changes_when_joint_order_or_equal_width_field_order_changes() -> None:
+    base = build_g1_flat_policy_io_contract()
+    base_digest = base.digest()
+
+    # 1. Swapping two controlled joints (left_knee_joint <-> right_knee_joint).
+    swapped_joints = replace(
+        base,
+        controlled_joint_names=_swap_tuple(base.controlled_joint_names, 3, 9),
+    )
+    assert swapped_joints.digest() != base_digest
+
+    # 2. Swapping two equal-width 3-dim observation fields (base_ang_vel <-> projected_gravity).
+    swapped_3d_actor_fields = _swap_tuple(base.actor_observation.fields, 0, 1)
+    swapped_3d_critic_fields = swapped_3d_actor_fields + base.critic_extra_fields
+    swapped_3d_contract = replace(
+        base,
+        actor_observation=ObservationSpec(fields=swapped_3d_actor_fields, dtype=base.actor_observation.dtype),
+        critic_observation=ObservationSpec(fields=swapped_3d_critic_fields, dtype=base.critic_observation.dtype),
+    )
+    assert swapped_3d_contract.actor_obs_dim == 78
+    assert swapped_3d_contract.critic_obs_dim == 81
+    assert swapped_3d_contract.digest() != base_digest
+
+    # 3. Swapping two equal-width 23-dim observation fields (joint_pos_rel <-> joint_vel_rel).
+    swapped_23d_actor_fields = _swap_tuple(base.actor_observation.fields, 3, 4)
+    swapped_23d_critic_fields = swapped_23d_actor_fields + base.critic_extra_fields
+    swapped_23d_contract = replace(
+        base,
+        actor_observation=ObservationSpec(fields=swapped_23d_actor_fields, dtype=base.actor_observation.dtype),
+        critic_observation=ObservationSpec(fields=swapped_23d_critic_fields, dtype=base.critic_observation.dtype),
+    )
+    assert swapped_23d_contract.actor_obs_dim == 78
+    assert swapped_23d_contract.critic_obs_dim == 81
+    assert swapped_23d_contract.digest() != base_digest
+
+    # 4. Changing action scale, clip range, task_id, locked hand order, or field unit.
+    assert replace(base, action=replace(base.action, scale=0.25)).digest() != base_digest
+    assert replace(base, action=replace(base.action, clip_range=(-2.0, 2.0))).digest() != base_digest
+    assert replace(base, task_id="HLP-Velocity-Flat-G1-v1").digest() != base_digest
+    assert (
+        replace(base, locked_hand_joint_names=_swap_tuple(base.locked_hand_joint_names, 0, 1)).digest() != base_digest
+    )
+
+    changed_unit_extra = (replace(base.critic_extra_fields[0], unit="cm/s"),)
+    changed_unit_contract = replace(
+        base,
+        critic_observation=ObservationSpec(
+            fields=base.actor_observation.fields + changed_unit_extra,
+            dtype=base.critic_observation.dtype,
+        ),
+    )
+    assert changed_unit_contract.digest() != base_digest
+
+
+def test_contract_validation_rejects_inconsistent_definitions() -> None:
+    base = build_g1_flat_policy_io_contract()
+
+    # Duplicate controlled joint.
+    with pytest.raises(ValueError, match="duplicate"):
+        replace(base, controlled_joint_names=(base.controlled_joint_names[0],) + base.controlled_joint_names[:-1])
+
+    # Controlled joint overlapping locked hand joint.
+    with pytest.raises(ValueError, match="disjoint"):
+        replace(base, locked_hand_joint_names=(base.controlled_joint_names[0],) + base.locked_hand_joint_names[1:])
+
+    # Action dimension mismatch.
+    with pytest.raises(ValueError, match="action.dim"):
+        replace(base, action=ActionSpec(dim=22))
+
+    # Critic prefix mismatch (swapped equal-width fields only in critic).
+    swapped_critic_prefix = _swap_tuple(base.actor_observation.fields, 0, 1) + base.critic_extra_fields
+    with pytest.raises(ValueError, match="exact actor_observation field prefix"):
+        replace(
+            base,
+            critic_observation=ObservationSpec(fields=swapped_critic_prefix, dtype=base.critic_observation.dtype),
+        )
+
+    # Joint-ordered observation field with wrong dimension.
+    bad_joint_field = ObservationField(
+        name="joint_pos_rel",
+        dim=22,
+        unit="rad",
+        frame="joint",
+        description="Broken joint count.",
+        uses_controlled_joint_order=True,
+    )
+    bad_actor_fields = (
+        *base.actor_observation.fields[:3],
+        bad_joint_field,
+        *base.actor_observation.fields[4:],
+    )
+    with pytest.raises(ValueError, match="uses controlled joint order"):
+        replace(
+            base,
+            actor_observation=ObservationSpec(fields=bad_actor_fields, dtype="float32"),
+            critic_observation=ObservationSpec(
+                fields=bad_actor_fields + base.critic_extra_fields,
+                dtype="float32",
+            ),
+        )
+
+    # Corrupted slice metadata in deserialized dictionary.
+    corrupted = copy.deepcopy(base.to_dict())
+    corrupted["actor_observation"]["fields"][0]["slice"] = [0, 4]
+    with pytest.raises(ValueError, match="slice mismatch"):
+        PolicyIOContract.from_dict(corrupted)
