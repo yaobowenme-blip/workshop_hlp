@@ -11,6 +11,7 @@ from typing import Any
 
 TASK_ID: str = "HLP-Velocity-Flat-G1-v0"
 
+# 23 维受控关节顺序
 CONTROLLED_JOINT_NAMES: tuple[str, ...] = (
     "left_hip_pitch_joint",
     "left_hip_roll_joint",
@@ -40,12 +41,13 @@ CONTROLLED_JOINT_NAMES: tuple[str, ...] = (
 _HAND_SIDES: tuple[str, ...] = ("left", "right")
 _HAND_JOINT_STEMS: tuple[str, ...] = ("five", "three", "six", "four", "zero", "one", "two")
 
+# 14 维锁定手部关节
 LOCKED_HAND_JOINT_NAMES: tuple[str, ...] = tuple(
     f"{side}_{stem}_joint" for side in _HAND_SIDES for stem in _HAND_JOINT_STEMS
 )
 
 ACTION_DTYPE: str = "float32"
-ACTION_CLIP_RANGE: tuple[float, float] = (-1.0, 1.0)
+ACTION_CLIP_RANGE: tuple[float, float] | None = None
 ACTION_SCALE: float = 0.5
 ACTION_SCALE_UNIT: str = "rad"
 
@@ -84,7 +86,7 @@ class ActionSpec:
 
     dim: int
     dtype: str = ACTION_DTYPE
-    clip_range: tuple[float, float] = ACTION_CLIP_RANGE
+    clip_range: tuple[float, float] | None = ACTION_CLIP_RANGE
     scale: float = ACTION_SCALE
     scale_unit: str = ACTION_SCALE_UNIT
     semantics: str = "normalized_joint_position_offset"
@@ -92,13 +94,14 @@ class ActionSpec:
     def __post_init__(self) -> None:
         _validate_positive_int(self.dim, "action.dim")
         _validate_non_empty_str(self.dtype, "action.dtype")
-        if not isinstance(self.clip_range, tuple) or len(self.clip_range) != 2:
-            raise ValueError("action.clip_range must be a 2-tuple of (low, high).")
-        low, high = self.clip_range
-        _validate_finite_number(low, "action.clip_range[0]")
-        _validate_finite_number(high, "action.clip_range[1]")
-        if low >= high:
-            raise ValueError("action.clip_range lower bound must be strictly less than upper bound.")
+        if self.clip_range is not None:
+            if not isinstance(self.clip_range, tuple) or len(self.clip_range) != 2:
+                raise ValueError("action.clip_range must be None or a 2-tuple of (low, high).")
+            low, high = self.clip_range
+            _validate_finite_number(low, "action.clip_range[0]")
+            _validate_finite_number(high, "action.clip_range[1]")
+            if low >= high:
+                raise ValueError("action.clip_range lower bound must be strictly less than upper bound.")
         _validate_finite_number(self.scale, "action.scale")
         if self.scale <= 0:
             raise ValueError("action.scale must be strictly positive.")
@@ -109,7 +112,7 @@ class ActionSpec:
         return {
             "dim": self.dim,
             "dtype": self.dtype,
-            "clip_range": [float(self.clip_range[0]), float(self.clip_range[1])],
+            "clip_range": None if self.clip_range is None else [float(self.clip_range[0]), float(self.clip_range[1])],
             "scale": float(self.scale),
             "scale_unit": self.scale_unit,
             "semantics": self.semantics,
@@ -118,15 +121,19 @@ class ActionSpec:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ActionSpec:
         clip_raw = data["clip_range"]
-        if not isinstance(clip_raw, (list, tuple)) or len(clip_raw) != 2:
-            raise ValueError("action.clip_range must contain exactly two bounds.")
-        _validate_finite_number(clip_raw[0], "action.clip_range[0]")
-        _validate_finite_number(clip_raw[1], "action.clip_range[1]")
+        if clip_raw is None:
+            clip_range: tuple[float, float] | None = None
+        else:
+            if not isinstance(clip_raw, (list, tuple)) or len(clip_raw) != 2:
+                raise ValueError("action.clip_range must be None or contain exactly two bounds.")
+            _validate_finite_number(clip_raw[0], "action.clip_range[0]")
+            _validate_finite_number(clip_raw[1], "action.clip_range[1]")
+            clip_range = (float(clip_raw[0]), float(clip_raw[1]))
         _validate_finite_number(data["scale"], "action.scale")
         return cls(
             dim=data["dim"],
             dtype=data["dtype"],
-            clip_range=(float(clip_raw[0]), float(clip_raw[1])),
+            clip_range=clip_range,
             scale=float(data["scale"]),
             scale_unit=data["scale_unit"],
             semantics=data["semantics"],
@@ -404,7 +411,7 @@ ACTOR_OBSERVATION_FIELDS: tuple[ObservationField, ...] = (
         dim=len(CONTROLLED_JOINT_NAMES),
         unit="dimensionless",
         frame="joint",
-        description="Previous policy step clipped normalized action.",
+        description="Previous policy step action (clipped when action.clip_range is set).",
         uses_controlled_joint_order=True,
     ),
 )
@@ -440,13 +447,23 @@ G1_FLAT_CRITIC_OBSERVATION_SPEC: ObservationSpec = ObservationSpec(
 )
 
 
-def build_g1_flat_policy_io_contract() -> PolicyIOContract:
+def build_g1_flat_policy_io_contract(
+    *,
+    action_clip_range: tuple[float, float] | None = ACTION_CLIP_RANGE,
+) -> PolicyIOContract:
     """Construct the canonical Unitree G1 flat-velocity policy I/O contract."""
+    action_spec = ActionSpec(
+        dim=len(CONTROLLED_JOINT_NAMES),
+        dtype=ACTION_DTYPE,
+        clip_range=action_clip_range,
+        scale=ACTION_SCALE,
+        scale_unit=ACTION_SCALE_UNIT,
+    )
     return PolicyIOContract(
         task_id=TASK_ID,
         controlled_joint_names=CONTROLLED_JOINT_NAMES,
         locked_hand_joint_names=LOCKED_HAND_JOINT_NAMES,
-        action=G1_FLAT_ACTION_SPEC,
+        action=action_spec,
         actor_observation=G1_FLAT_ACTOR_OBSERVATION_SPEC,
         critic_observation=G1_FLAT_CRITIC_OBSERVATION_SPEC,
     )

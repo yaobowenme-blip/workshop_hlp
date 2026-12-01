@@ -7,6 +7,7 @@ from dataclasses import replace
 import pytest
 
 from humanoid_learning.contracts import (
+    ACTION_CLIP_RANGE,
     CONTROLLED_JOINT_NAMES,
     G1_FLAT_POLICY_IO_CONTRACT,
     LOCKED_HAND_JOINT_NAMES,
@@ -90,7 +91,8 @@ def test_task_id_and_action_metadata() -> None:
     assert contract.action_dim == 23
     assert contract.action.dim == 23
     assert contract.action.dtype == "float32"
-    assert contract.action.clip_range == (-1.0, 1.0)
+    assert ACTION_CLIP_RANGE is None
+    assert contract.action.clip_range is None
     assert contract.action.scale == 0.5
     assert contract.action.scale_unit == "rad"
 
@@ -179,21 +181,21 @@ def test_serialization_round_trip_and_digest_stability() -> None:
     assert rebuilt == contract
     assert rebuilt.digest() == digest
 
-    # Equivalent contract constructed with int bounds instead of float bounds must match digest.
-    equivalent_with_int_bounds = replace(
-        contract,
-        action=replace(contract.action, clip_range=(-1, 1)),  # type: ignore[arg-type]
-    )
-    assert equivalent_with_int_bounds == contract
-    assert equivalent_with_int_bounds.digest() == digest
-
     from_dict = PolicyIOContract.from_dict(contract.to_dict())
     assert from_dict == contract
     assert from_dict.digest() == digest
+    assert from_dict.action.clip_range is None
 
     from_json = PolicyIOContract.from_json(contract.to_json())
     assert from_json == contract
     assert from_json.digest() == digest
+
+    # Explicit clip_range variants must also round-trip cleanly and normalize int/float bounds.
+    clipped_float = build_g1_flat_policy_io_contract(action_clip_range=(-1.0, 1.0))
+    clipped_int = build_g1_flat_policy_io_contract(action_clip_range=(-1, 1))  # type: ignore[arg-type]
+    assert clipped_int == clipped_float
+    assert clipped_int.digest() == clipped_float.digest()
+    assert PolicyIOContract.from_json(clipped_float.to_json()) == clipped_float
 
 
 def test_digest_changes_when_joint_order_or_equal_width_field_order_changes() -> None:
@@ -233,7 +235,11 @@ def test_digest_changes_when_joint_order_or_equal_width_field_order_changes() ->
 
     # 4. Changing action scale, clip range, task_id, locked hand order, or field unit.
     assert replace(base, action=replace(base.action, scale=0.25)).digest() != base_digest
-    assert replace(base, action=replace(base.action, clip_range=(-2.0, 2.0))).digest() != base_digest
+    clipped_1 = build_g1_flat_policy_io_contract(action_clip_range=(-1.0, 1.0))
+    clipped_10 = build_g1_flat_policy_io_contract(action_clip_range=(-10.0, 10.0))
+    assert clipped_1.digest() != base_digest
+    assert clipped_10.digest() != base_digest
+    assert clipped_1.digest() != clipped_10.digest()
     assert replace(base, task_id="HLP-Velocity-Flat-G1-v1").digest() != base_digest
     assert (
         replace(base, locked_hand_joint_names=_swap_tuple(base.locked_hand_joint_names, 0, 1)).digest() != base_digest
@@ -264,6 +270,16 @@ def test_contract_validation_rejects_inconsistent_definitions() -> None:
     # Action dimension mismatch.
     with pytest.raises(ValueError, match="action.dim"):
         replace(base, action=ActionSpec(dim=22))
+
+    # Invalid action clip_range bounds.
+    with pytest.raises(ValueError, match="strictly less"):
+        ActionSpec(dim=23, clip_range=(1.0, 1.0))
+    with pytest.raises(ValueError, match="strictly less"):
+        ActionSpec(dim=23, clip_range=(2.0, -2.0))
+    with pytest.raises(ValueError, match="finite"):
+        ActionSpec(dim=23, clip_range=(float("nan"), 1.0))
+    with pytest.raises(ValueError, match="2-tuple"):
+        ActionSpec(dim=23, clip_range=(1.0,))  # type: ignore[arg-type]
 
     # Critic prefix mismatch (swapped equal-width fields only in critic).
     swapped_critic_prefix = _swap_tuple(base.actor_observation.fields, 0, 1) + base.critic_extra_fields
