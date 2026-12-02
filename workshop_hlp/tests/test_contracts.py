@@ -280,6 +280,30 @@ def test_serialization_round_trip_and_digest_stability() -> None:
     assert neg_zero_clip.to_json() == pos_zero_clip.to_json()
     assert neg_zero_clip.digest() == pos_zero_clip.digest()
 
+    # Non-ASCII metadata must be ASCII-escaped in canonical JSON and match independent SHA-256.
+    non_ascii_extra = (replace(contract.critic_extra_fields[0], description="机体坐标系线速度"),)
+    non_ascii_contract = replace(
+        contract,
+        critic_observation=ObservationSpec(
+            fields=contract.actor_observation.fields + non_ascii_extra,
+            dtype=contract.critic_observation.dtype,
+        ),
+    )
+    non_ascii_json = non_ascii_contract.to_json()
+    assert "机体坐标系线速度" not in non_ascii_json
+    assert r"\u673a\u4f53\u5750\u6807\u7cfb\u7ebf\u901f\u5ea6" in non_ascii_json
+    expected_non_ascii_payload = copy.deepcopy(independent_payload)
+    expected_non_ascii_payload["critic_observation"]["fields"][-1]["description"] = "机体坐标系线速度"
+    expected_non_ascii_json = json.dumps(
+        expected_non_ascii_payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+    expected_non_ascii_digest = hashlib.sha256(expected_non_ascii_json.encode("utf-8")).hexdigest()
+    assert non_ascii_json == expected_non_ascii_json
+    assert non_ascii_contract.digest() == expected_non_ascii_digest
+
 
 def test_digest_changes_when_joint_order_or_equal_width_field_order_changes() -> None:
     base = build_g1_flat_policy_io_contract()
@@ -374,6 +398,16 @@ def test_contract_validation_rejects_inconsistent_definitions() -> None:
     with pytest.raises(ValueError, match="precision loss"):
         ActionSpec.from_dict(bad_precision_action)
 
+    bad_precision_scale_action = copy.deepcopy(base.action.to_dict())
+    bad_precision_scale_action["scale"] = 2**53 + 1
+    with pytest.raises(ValueError, match="precision loss"):
+        ActionSpec.from_dict(bad_precision_scale_action)
+
+    bad_overflow_scale_action = copy.deepcopy(base.action.to_dict())
+    bad_overflow_scale_action["scale"] = 10**400
+    with pytest.raises(ValueError, match="representable as a finite float"):
+        ActionSpec.from_dict(bad_overflow_scale_action)
+
     # Critic prefix mismatch (swapped equal-width fields only in critic).
     swapped_critic_prefix = _swap_tuple(base.actor_observation.fields, 0, 1) + base.critic_extra_fields
     with pytest.raises(ValueError, match="exact actor_observation field prefix"):
@@ -431,3 +465,25 @@ def test_contract_validation_rejects_inconsistent_definitions() -> None:
     corrupted_float_slice["actor_observation"]["fields"][0]["slice"] = [0.0, 3]
     with pytest.raises(ValueError, match="non-negative integer"):
         PolicyIOContract.from_dict(corrupted_float_slice)
+
+    corrupted_right_float_slice = copy.deepcopy(base.to_dict())
+    corrupted_right_float_slice["actor_observation"]["fields"][0]["slice"] = [0, 3.0]
+    with pytest.raises(ValueError, match="non-negative integer"):
+        PolicyIOContract.from_dict(corrupted_right_float_slice)
+
+    single_dim_obs = ObservationSpec(
+        fields=(
+            ObservationField(
+                name="scalar_obs",
+                dim=1,
+                unit="dimensionless",
+                frame="base",
+                description="Single-element observation for right-endpoint bool check.",
+            ),
+        ),
+        dtype="float32",
+    )
+    corrupted_right_bool_obs = single_dim_obs.to_dict()
+    corrupted_right_bool_obs["fields"][0]["slice"] = [0, True]
+    with pytest.raises(ValueError, match="non-negative integer"):
+        ObservationSpec.from_dict(corrupted_right_bool_obs)
